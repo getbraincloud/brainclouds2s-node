@@ -10,9 +10,11 @@ var RTT = require('./brainclouds2s-rtt')
 
 // Constants
 const SERVER_SESSION_EXPIRED = 40365    // Error code for expired session
+const CLIENT_NETWORK_ERROR = 90001
+const MAX_SESSION_RETRIES = 3
 const HEARTBEAT_INTERVALE_MS = 60 * 30 * 1000   // 30 minutes heartbeat interval
 
-const SENSITIVE_KEYS = ['secretKey', 'serverSecret', 'ApiKey', 'secret', 'token', 'X-RTT-SECRET']
+const SENSITIVE_KEYS = ['secretKey', 'serverSecret', 'ApiKey', 'secret', 'token', 'X-RTT-SECRET', 'sessionId']
 
 function redactSecretKeys(s) {
     for (const key of SENSITIVE_KEYS) {
@@ -69,7 +71,8 @@ function s2sRequest(context, json, callback) {
         // The whole response has been received. Print out the result.
         res.on('end', () => {
             if (context.logEnabled) {
-                console.log(`[S2S RECV ${context.appId}] ${data}`)
+                const logData = context.showSecretLogs ? data : redactSecretKeys(data)
+                console.log(`[S2S RECV ${context.appId}] ${logData}`)
             }
             let responseData = null;
             if (data) {
@@ -100,7 +103,8 @@ function startHeartbeat(context) {
         if (context.logEnabled) {
             console.log("Heartbeat")
         }
-        request(context, {
+        // Queued like any request, so it never pops someone else's entry.
+        queueRequest(context, {
             service: "heartbeat",
             operation: "HEARTBEAT"
         }, (context, data) => {
@@ -116,6 +120,29 @@ function stopHeartbeat(context) {
         clearInterval(context.heartbeatInternalId)
         context.heartbeatInternalId = null
     }
+}
+
+// Tests set context.transport to feed canned responses.
+function send(context, json, callback) {
+    (context.transport || s2sRequest)(context, json, callback)
+}
+
+function networkError() {
+    return { status: 900, reason_code: CLIENT_NETWORK_ERROR, status_message: "No response from server" }
+}
+
+// The message if there is one, else the packet body.
+function responseOf(data) {
+    if (data && data.messageResponses && data.messageResponses.length > 0) {
+        return data.messageResponses[0]
+    }
+    return data || networkError()
+}
+
+// 40365 can come at packet level (HTTP 403) or message level (HTTP 200).
+function isSessionExpired(data) {
+    const message = data ? responseOf(data) : null
+    return !!message && message.status != 200 && message.reason_code === SERVER_SESSION_EXPIRED
 }
 
 function authenticateInternal(context, callback) {
@@ -137,40 +164,40 @@ function authenticateInternal(context, callback) {
         ]
     }
 
-    s2sRequest(context, json, (context, data) => {
-        if (data && data.messageResponses && data.messageResponses.length > 0) {
-            let message = data.messageResponses[0]
+    send(context, json, (context, data) => {
+        let message = responseOf(data)
 
-            if (data.messageResponses[0].status === 200) {
-                context.state = STATE_CONNECTED
-                context.packetId = data.packetId + 1
-                context.sessionId = message.data.sessionId
+        if (message.status === 200 && message.data && message.data.sessionId) {
+            context.state = STATE_CONNECTED
+            context.packetId = data.packetId + 1
+            context.sessionId = message.data.sessionId
 
-                // Start heartbeat
-                startHeartbeat(context)
-            }
-            else {
-                failAllRequests(context, message);
-            }
-
-            callCallback(context, message, callback)
+            // Start heartbeat
+            startHeartbeat(context)
         }
         else {
-            failAllRequests(context, null);
-            exports.disconnect(context)
-            callCallback(context, null, callback)
+            expireSession(context)
+            context.retryCount = 0
+            failAllRequests(context, message)
         }
+
+        callCallback(context, message, callback)
     })
 }
 
+function expireSession(context) {
+    stopHeartbeat(context)
+    context.state = STATE_DISCONNECTED
+    context.packetId = 0
+    context.sessionId = null
+}
+
+// Re-auth, then resend the head of the queue (still there; never re-queued).
 function reAuth(context) {
-    authenticateInternal(context, (context, data) => {
-        if (data) {
-            context.requestQueue.push({ json: json, callback: callback });
-            if (context.requestQueue.length > 0) {
-                let nextRequest = context.requestQueue[0];
-                request(context, nextRequest.json, nextRequest.callback)
-            }
+    authenticateInternal(context, (context) => {
+        if (context.state == STATE_CONNECTED && context.requestQueue.length > 0) {
+            let nextRequest = context.requestQueue[0];
+            request(context, nextRequest.json, nextRequest.callback)
         }
     })
 }
@@ -187,14 +214,11 @@ function queueRequest(context, json, callback) {
 }
 
 function failAllRequests(context, message) {
-    
     // Callback to all queued messages
     let requestQueue = context.requestQueue;
     context.requestQueue = [];
-    for (let request in context.requestQueue) {
-        if (request.callback) {
-            callCallback(context, message, request.callback);
-        }
+    for (let queued of requestQueue) {
+        callCallback(context, message, queued.callback);
     }
 }
 
@@ -207,31 +231,24 @@ function request(context, json, callback) {
 
     context.packetId++
 
-    s2sRequest(context, packet, (context, data) => {
-        if (data && data.status != 200 && data.reason_code === SERVER_SESSION_EXPIRED && context.retryCount < 3) {
-            stopHeartbeat(context)
-            context.authenticated = false
+    send(context, packet, (context, data) => {
+        // Only a request sent with a session can recover; before authenticate() it just fails.
+        if (packet.sessionId && isSessionExpired(data) && context.retryCount < MAX_SESSION_RETRIES) {
             context.retryCount++
-            context.packetId = 0
-            context.sessionId = null
+            expireSession(context)
             reAuth(context);
             return
         }
 
-        if (data && data.messageResponses && data.messageResponses.length > 0) {
-            callCallback(context, data.messageResponses[0], callback)
-        }
-        else {
-            // Error that has no packets
-            callCallback(context, data, callback)
-        }
+        // Callback first, so a request made from it queues behind this one
+        callCallback(context, responseOf(data), callback)
 
         // This request is complete and safe to remove from queue after invoking callback
-        context.requestQueue.splice(0, 1); // Remove this request from the queue
+        context.requestQueue.splice(0, 1);
         context.retryCount = 0;
 
         // Do next request in queue
-        if (context.requestQueue.length > 0) {
+        if (context.requestQueue.length > 0 && context.state != STATE_AUTHENTICATING) {
             let nextRequest = context.requestQueue[0];
             request(context, nextRequest.json, nextRequest.callback)
         }

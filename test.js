@@ -2,6 +2,7 @@
 const fs = require('fs')
 let S2S = require('./brainclouds2s.js');
 let GFV3 = require('./brainclouds2s-globalfilev3.js');
+let PRL = require('./brainclouds2s-prl.js');
 
 /**
  * Tests are running within NodeJS not a browser.
@@ -121,12 +122,9 @@ async function asyncTest(name, expected, testFn)
     
     test_name = module_name + " : " + name;
 
-    if (!isModuleRunnable)
+    if (!isModuleRunnable && !name.match(new RegExp(filters, "i")))
     {
-        // if (filters && !name.match(new RegExp(filters, "i")))
-        // {
-            return;
-        // }
+        return;
     }
 
     ++test_count;
@@ -217,317 +215,620 @@ function equal(actual, expected, log)
     else failed(actual + " != " + expected, log);
 }
 
+function notEqual(actual, expected, log)
+{
+    if (actual !== expected) passed(actual + " != " + expected, log);
+    else failed(actual + " == " + expected, log);
+}
+
 function greaterEq(actual, expected, log)
 {
     if (actual >= expected) passed(actual + " >= " + expected, log);
     else failed(actual + " < " + expected, log);
 }
 
+const STATE_DISCONNECTED = 0
+const STATE_CONNECTED = 2
+
+function newContext(autoAuth, serverSecret)
+{
+    let s2s = S2S.init(GAME_ID, SERVER_NAME, serverSecret || SERVER_SECRET, S2S_URL, autoAuth)
+    S2S.setLogEnabled(s2s, true)
+    return s2s
+}
+
+function runScript(scriptName)
+{
+    return { service: "script", operation: "RUN", data: { scriptName: scriptName || "testScript2" } }
+}
+
+const BAD_OPERATION = { service: "script", operation: "NOT_AN_OPERATION", data: {} }
+
+// Canned-response context: handler(message) returns the packet the server would send.
+function cannedContext(handler)
+{
+    let s2s = S2S.init("00000", "canned", "canned", "localhost", false)
+    s2s.sent = []
+    s2s.transport = (context, packet, callback) =>
+    {
+        let message = packet.messages[0]
+        s2s.sent.push(message.operation === "AUTHENTICATE" ? "AUTH" : message.data.scriptName)
+        let response = handler(message)
+        setImmediate(() => callback(context, response))
+    }
+    return s2s
+}
+
+const CANNED_AUTH_OK = { packetId: 0, status: 200, messageResponses: [{ status: 200, data: { sessionId: "canned-session" } }] }
+const CANNED_AUTH_FAIL = { packetId: 0, status: 200, messageResponses: [{ status: 403, reason_code: 40001, status_message: "canned auth failure" }] }
+const CANNED_OK = { packetId: 1, status: 200, messageResponses: [{ status: 200, data: {} }] }
+const CANNED_EXPIRED_MESSAGE = { packetId: 1, status: 200, messageResponses: [{ status: 403, reason_code: 40365 }] }
+const CANNED_EXPIRED_PACKET = { status: 403, reason_code: 40365 }
+
+function count(list, item)
+{
+    return list.filter(x => x === item).length
+}
+
 async function run_tests()
 {
-    if (!module("S2S", null, null)) return;
+    module("S2S", null, null);
 
-    // Heartbeat test (This can be a long test, keep that commented for now)
-    // When testing that, change HEARTBEAT_INTERVALE_MS to 10sec in brainclouds2s.js
-    if (false)
+    // ---- CreateContext ----
+
+    await asyncTest("CreateContext.Create", 2, () =>
     {
-        await asyncTest("hearbeat", 2, () =>
-        {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false)
-            S2S.setLogEnabled(s2s, true)
-        
-            S2S.authenticate(s2s, (s2s, result) =>
-            {
-                equal(result && result.status, 200, JSON.stringify(result));
+        let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false)
+        equal(s2s.state, STATE_DISCONNECTED, "Not authenticated")
+        equal(s2s.sessionId, null, "No session")
+        resolve_test();
+    })
 
-                console.log(`Waiting for session to timeout for 25sec`)
-                setTimeout(function() {
-                    S2S.request(s2s, {
-                        service: "script", 
-                        operation: "RUN", 
-                        data: {
-                            scriptName: "testScript2" 
-                        }
-                    }, (s2s, result) =>
-                    {
-                        equal(result && result.status, 200, JSON.stringify(result));
-                        resolve_test();
-                    })
-                }, 25 * 1000)
-            })
+    // ---- ValidContext ----
+
+    await asyncTest("ValidContext.Authenticate", 3, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            equal(s2s.state, STATE_CONNECTED, "Connected");
+            ok(!!s2s.sessionId, "Has session");
+            resolve_test();
         })
-    }
+    })
 
-    // Auto auth
-    // if (false)
+    await asyncTest("ValidContext.RunScript", 2, () =>
     {
-        await asyncTest("runScriptWithAutoAuth", 1, () =>
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
         {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, true)
-            S2S.setLogEnabled(s2s, true)
-
-            S2S.request(s2s, {
-                service: "script", 
-                operation: "RUN", 
-                data: {
-                    scriptName: "testScript2" 
-                }
-            }, (s2s, result) =>
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, runScript(), (s2s, result) =>
             {
                 equal(result && result.status, 200, JSON.stringify(result));
                 resolve_test();
             })
         })
+    })
 
-        await asyncTest("runManyScriptWithAutoAuth", 3, () =>
+    await asyncTest("ValidContext.SuccessiveCalls", 4, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
         {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, true)
-            S2S.setLogEnabled(s2s, true)
-
-            // Queue many at once
+            equal(result && result.status, 200, JSON.stringify(result));
             let doneCount = 0;
             for (let i = 0; i < 3; ++i)
-                S2S.request(s2s, {
-                    service: "script", 
-                    operation: "RUN", 
-                    data: {
-                        scriptName: "testScript2" 
-                    }
-                }, (s2s, result) =>
+                S2S.request(s2s, runScript(), (s2s, result) =>
                 {
                     equal(result && result.status, 200, JSON.stringify(result));
-                    ++doneCount;
-                    if (doneCount == 3) resolve_test();
+                    if (++doneCount == 3) resolve_test();
                 })
         })
+    })
 
-        await asyncTest("runScriptWithUnicodeWithAutoAuth", () =>
+    await asyncTest("ValidContext.BadRequestJson", 3, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
         {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, true)
-            S2S.setLogEnabled(s2s, true)
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, {}, (s2s, result) =>
+            {
+                notEqual(result && result.status, 200, JSON.stringify(result));
+                S2S.request(s2s, runScript(), (s2s, result) =>
+                {
+                    equal(result && result.status, 200, "Context still works: " + JSON.stringify(result));
+                    resolve_test();
+                })
+            })
+        })
+    })
 
+    await asyncTest("ValidContext.BadRequest", 3, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, BAD_OPERATION, (s2s, result) =>
+            {
+                notEqual(result && result.status, 200, JSON.stringify(result));
+                S2S.request(s2s, runScript(), (s2s, result) =>
+                {
+                    equal(result && result.status, 200, "Context still works: " + JSON.stringify(result));
+                    resolve_test();
+                })
+            })
+        })
+    })
+
+    await asyncTest("ValidContext.RunScriptUnicode", 3, () =>
+    {
+        const text = "Player wysłał(a) ci zaproszenie do znajomych"
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            let lines = []
+            let realLog = console.log
+            console.log = (...args) => { lines.push(args.join(" ")); realLog(...args) }
             S2S.request(s2s, {
                 service: "script",
                 operation: "RUN",
                 data: {
-                    scriptName: "testScript2", 
+                    scriptName: "testScript2",
                     scriptData: {
-                        profileIds: [
-                            "Some profile ID"
-                        ],
-                        alertContent: {
-                            body: "Player wysłał(a) ci zaproszenie do znajomych"
-                        },
+                        profileIds: ["Some profile ID"],
+                        alertContent: { body: text },
                         customData: {}
                     }
                 }
             }, (s2s, result) =>
             {
-                equal(result.status, 200, JSON.stringify(result));
+                console.log = realLog
+                equal(result && result.status, 200, JSON.stringify(result));
+                // testScript2 doesn't echo, so check the text went out intact.
+                ok(lines.some(l => l.indexOf("[S2S SEND") === 0 && l.indexOf(text) >= 0), "Unicode sent unchanged");
                 resolve_test();
             })
         })
+    })
 
-        // This was to test a edge case, it's a very slow test that takes 2 hours
-        // await asyncTest("heartbeat test WithAutoAuth", () =>
-        // {
-        //     setTimeout(() =>
-        //     {
-        //         S2S.request(s2s, {
-        //             service: "script",
-        //             operation: "RUN",
-        //             data: {
-        //                 scriptName: "testScript2", 
-        //                 scriptData: {
-        //                     profileIds: [
-        //                         "Some profile ID"
-        //                     ],
-        //                     alertContent: {
-        //                         body: "Player wysłał(a) ci zaproszenie do znajomych"
-        //                     },
-        //                     customData: {}
-        //                 }
-        //             }
-        //         }, (s2s, result) =>
-        //         {
-        //             equal(result.status, 200, JSON.stringify(result));
-        //             resolve_test();
-        //         })
-        //     }, 2 * 60 * 60 * 1000)
-        // })
-    }
-
-    // auth
-    // if (false)
+    await asyncTest("ValidContext.RequestBeforeAuthFails", 5, () =>
     {
-        await asyncTest("runScriptWithoutAuth", 1, () =>
-        {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false)
-            S2S.setLogEnabled(s2s, true)
-        
-            S2S.request(s2s, {
-                service: "script", 
-                operation: "RUN", 
-                data: {
-                    scriptName: "testScript2" 
-                }
-            }, (s2s, result) =>
+        let s2s = newContext(false)
+        let doneCount = 0;
+        for (let i = 0; i < 3; ++i)
+            S2S.request(s2s, runScript(), (s2s, result) =>
             {
                 equal(result && result.status, 403, JSON.stringify(result));
+                if (++doneCount < 3) return
+                setImmediate(() =>
+                {
+                    equal(s2s.state, STATE_DISCONNECTED, "Still not authenticated");
+                    equal(s2s.sessionId, null, "No session");
+                    resolve_test();
+                })
+            })
+    })
+
+    // ---- AutoAuth ----
+
+    await asyncTest("AutoAuth.FirstRequestAuthenticates", 3, () =>
+    {
+        let s2s = newContext(true)
+        S2S.request(s2s, runScript(), (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            equal(s2s.state, STATE_CONNECTED, "Connected");
+            ok(!!s2s.sessionId, "Has session");
+            resolve_test();
+        })
+    })
+
+    await asyncTest("AutoAuth.RunScript", 1, () =>
+    {
+        let s2s = newContext(true)
+        S2S.request(s2s, runScript(), (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            resolve_test();
+        })
+    })
+
+    await asyncTest("AutoAuth.SuccessiveCalls", 3, () =>
+    {
+        let s2s = newContext(true)
+        let doneCount = 0;
+        for (let i = 0; i < 3; ++i)
+            S2S.request(s2s, runScript(), (s2s, result) =>
+            {
+                equal(result && result.status, 200, JSON.stringify(result));
+                if (++doneCount == 3) resolve_test();
+            })
+    })
+
+    await asyncTest("AutoAuth.BadRequest", 2, () =>
+    {
+        let s2s = newContext(true)
+        S2S.request(s2s, BAD_OPERATION, (s2s, result) =>
+        {
+            notEqual(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, runScript(), (s2s, result) =>
+            {
+                equal(result && result.status, 200, "Context still works: " + JSON.stringify(result));
                 resolve_test();
             })
         })
+    })
 
-        await asyncTest("runManyScriptWithoutAuth", 3, () =>
+    await asyncTest("AutoAuth.BadSecretFails", 4, () =>
+    {
+        let s2s = newContext(true, "not-the-secret")
+        let doneCount = 0;
+        for (let i = 0; i < 3; ++i)
+            S2S.request(s2s, runScript(), (s2s, result) =>
+            {
+                notEqual(result && result.status, 200, JSON.stringify(result));
+                if (++doneCount < 3) return
+                equal(s2s.state, STATE_DISCONNECTED, "Not authenticated");
+                resolve_test();
+            })
+    })
+
+    // ---- BadServerSecret ----
+
+    await asyncTest("BadServerSecret.AuthFails", 2, () =>
+    {
+        let s2s = newContext(false, "not-the-secret")
+        S2S.authenticate(s2s, (s2s, result) =>
         {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false)
-            S2S.setLogEnabled(s2s, true)
-        
-            // Queue many at once
+            notEqual(result && result.status, 200, JSON.stringify(result));
+            equal(s2s.state, STATE_DISCONNECTED, "Disconnected");
+            resolve_test();
+        })
+    })
+
+    await asyncTest("BadServerSecret.SuccessiveCallsFail", 4, () =>
+    {
+        let s2s = newContext(false, "not-the-secret")
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            notEqual(result && result.status, 200, JSON.stringify(result));
             let doneCount = 0;
             for (let i = 0; i < 3; ++i)
-                S2S.request(s2s, {
-                    service: "script", 
-                    operation: "RUN", 
-                    data: {
-                        scriptName: "testScript2" 
-                    }
-                }, (s2s, result) =>
+                S2S.request(s2s, runScript(), (s2s, result) =>
                 {
-                    equal(result && result.status, 403, JSON.stringify(result));
-                    ++doneCount;
-                    if (doneCount == 3)
-                    {
-                        resolve_test();
-                    }
+                    notEqual(result && result.status, 200, JSON.stringify(result));
+                    if (++doneCount == 3) resolve_test();
                 })
         })
+    })
 
-        await asyncTest("runScriptWithAuth", 2, () =>
+    // ---- BadRequests ----
+
+    await asyncTest("BadRequests.SingleBadRequest", 2, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
         {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false)
-            S2S.setLogEnabled(s2s, true)
-        
-            S2S.authenticate(s2s, (s2s, result) =>
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, BAD_OPERATION, (s2s, result) =>
+            {
+                notEqual(result && result.status, 200, JSON.stringify(result));
+                resolve_test();
+            })
+        })
+    })
+
+    await asyncTest("BadRequests.QueueWithOneBad", 4, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, runScript(), (s2s, result) =>
+            {
+                equal(result && result.status, 200, "First: " + JSON.stringify(result));
+            })
+            S2S.request(s2s, BAD_OPERATION, (s2s, result) =>
+            {
+                notEqual(result && result.status, 200, "Bad: " + JSON.stringify(result));
+            })
+            S2S.request(s2s, runScript(), (s2s, result) =>
+            {
+                equal(result && result.status, 200, "Last: " + JSON.stringify(result));
+                resolve_test();
+            })
+        })
+    })
+
+    // ---- SessionExpiry ----
+
+    await asyncTest("SessionExpiry.PacketLevelRecovers", 3, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            s2s.sessionId = "not-a-session"
+            S2S.request(s2s, runScript(), (s2s, result) =>
             {
                 equal(result && result.status, 200, JSON.stringify(result));
+                ok(s2s.sessionId && s2s.sessionId !== "not-a-session", "New session");
+                resolve_test();
+            })
+        })
+    })
 
-                S2S.request(s2s, {
-                    service: "script", 
-                    operation: "RUN", 
-                    data: {
-                        scriptName: "testScript2" 
-                    }
-                }, (s2s, result) =>
+    await asyncTest("SessionExpiry.MessageLevelRecovers", 4, () =>
+    {
+        let runs = 0
+        let s2s = cannedContext(message =>
+        {
+            if (message.operation === "AUTHENTICATE") return CANNED_AUTH_OK
+            return ++runs === 1 ? CANNED_EXPIRED_MESSAGE : CANNED_OK
+        })
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, runScript("canned"), (s2s, result) =>
+            {
+                equal(result && result.status, 200, JSON.stringify(result));
+                equal(s2s.sent.join(","), "AUTH,canned,AUTH,canned", "Re-auth then resend");
+                setImmediate(() =>
                 {
-                    equal(result && result.status, 200, JSON.stringify(result));
+                    equal(s2s.requestQueue.length, 0, "Queue empty");
                     resolve_test();
                 })
             })
         })
+    })
 
-        await asyncTest("runManyScriptWithAuth", 4, () =>
+    await asyncTest("SessionExpiry.RetryLimit", 6, () =>
+    {
+        let s2s = cannedContext(message =>
         {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false)
-            S2S.setLogEnabled(s2s, true)
-
-            S2S.authenticate(s2s, (s2s, result) =>
+            if (message.operation === "AUTHENTICATE") return CANNED_AUTH_OK
+            return message.data.scriptName === "expire" ? CANNED_EXPIRED_PACKET : CANNED_OK
+        })
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, runScript("expire"), (s2s, result) =>
             {
-                equal(result && result.status, 200, JSON.stringify(result));
-
-                // Queue many at once
-                let doneCount = 0;
-                for (let i = 0; i < 3; ++i)
-                    S2S.request(s2s, {
-                        service: "script", 
-                        operation: "RUN", 
-                        data: {
-                            scriptName: "testScript2" 
-                        }
-                    }, (s2s, result) =>
-                    {
-                        equal(result && result.status, 200, JSON.stringify(result));
-                        ++doneCount;
-                        if (doneCount == 3) resolve_test();
-                    })
+                equal(result && result.reason_code, 40365, JSON.stringify(result));
+                equal(count(s2s.sent, "expire"), 4, "Sent once + 3 retries");
+                equal(count(s2s.sent, "AUTH"), 4, "Authenticated once + 3 re-auths");
+            })
+            S2S.request(s2s, runScript("next"), (s2s, result) =>
+            {
+                equal(result && result.status, 200, "Next queued request runs: " + JSON.stringify(result));
+                equal(s2s.retryCount, 0, "Retry count reset");
+                resolve_test();
             })
         })
+    })
 
-        await asyncTest("RTT", 4, () => {
-            let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false)
-            let channelID = GAME_ID + ":sy:mysyschannel"
-            let postChatJSON = {
-                service: "chat",
-                operation: "SYS_POST_CHAT_MESSAGE",
-                data: {
-                    channelId: channelID,
-                    content: {
-                        text: "Hello World",
-                        custom: {
-                            somethingCustom: "wow"
-                        }
-                    },
-                    recordInHistory: false,
-                    from: {
-                        name: "Homer",
-                        pic: "http://www.simpsons.test/homer.jpg"
+    await asyncTest("SessionExpiry.ReauthFailureFailsQueue", 5, () =>
+    {
+        let auths = 0
+        let s2s = cannedContext(message =>
+        {
+            if (message.operation === "AUTHENTICATE") return ++auths === 1 ? CANNED_AUTH_OK : CANNED_AUTH_FAIL
+            return CANNED_EXPIRED_MESSAGE
+        })
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            let doneCount = 0
+            let onDone = (s2s, result) =>
+            {
+                equal(result && result.reason_code, 40001, "Gets the auth failure: " + JSON.stringify(result));
+                if (++doneCount < 2) return
+                equal(s2s.requestQueue.length, 0, "Queue cleared");
+                equal(s2s.state, STATE_DISCONNECTED, "Disconnected");
+                resolve_test();
+            }
+            S2S.request(s2s, runScript("current"), onDone)
+            S2S.request(s2s, runScript("queued"), onDone)
+        })
+    })
+
+    await asyncTest("SessionExpiry.OtherErrorsNotRetried", 5, () =>
+    {
+        let s2s = cannedContext(message =>
+        {
+            if (message.operation === "AUTHENTICATE") return CANNED_AUTH_OK
+            if (message.data.scriptName === "message500") return { packetId: 1, status: 200, messageResponses: [{ status: 500, reason_code: 40300 }] }
+            return { status: 500, reason_code: 40300 }
+        })
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, runScript("message500"), (s2s, result) =>
+            {
+                equal(result && result.status, 500, "Message-level 500: " + JSON.stringify(result));
+            })
+            S2S.request(s2s, runScript("packet500"), (s2s, result) =>
+            {
+                equal(result && result.status, 500, "Packet-level 500: " + JSON.stringify(result));
+                equal(s2s.sent.join(","), "AUTH,message500,packet500", "No re-auth, no resend");
+                equal(s2s.state, STATE_CONNECTED, "Still connected");
+                resolve_test();
+            })
+        })
+    })
+
+    // ---- Callbacks ----
+
+    await asyncTest("Callbacks.NullCallback", 2, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, runScript(), null)
+            S2S.request(s2s, runScript(), (s2s, result) =>
+            {
+                equal(result && result.status, 200, "Request after the null-callback one: " + JSON.stringify(result));
+                resolve_test();
+            })
+        })
+    })
+
+    await asyncTest("Callbacks.ErrorReturnsJson", 6, () =>
+    {
+        let s2s = cannedContext(message =>
+        {
+            if (message.operation === "AUTHENTICATE") return CANNED_AUTH_OK
+            if (message.data.scriptName === "network") return null
+            return { status: 502 }
+        })
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, runScript("network"), (s2s, result) =>
+            {
+                equal(typeof result, "object", "Network failure is JSON");
+                equal(result && result.status, 900, JSON.stringify(result));
+            })
+            S2S.request(s2s, runScript("http502"), (s2s, result) =>
+            {
+                equal(result && result.status, 502, "HTTP error with no messages: " + JSON.stringify(result));
+
+                // Auth with no response also calls back with JSON.
+                let dead = cannedContext(() => null)
+                S2S.authenticate(dead, (dead, result) =>
+                {
+                    equal(result && result.status, 900, "Auth network failure: " + JSON.stringify(result));
+                    equal(dead.state, STATE_DISCONNECTED, "Disconnected");
+                    resolve_test();
+                })
+            })
+        })
+    })
+
+    // ---- Heartbeat ----
+
+    await asyncTest("Heartbeat.KeepsSessionAlive", 3, () =>
+    {
+        let s2s = newContext(false)
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.request(s2s, { service: "heartbeat", operation: "HEARTBEAT" }, (s2s, result) =>
+            {
+                equal(result && result.status, 200, "Heartbeat: " + JSON.stringify(result));
+                S2S.request(s2s, runScript(), (s2s, result) =>
+                {
+                    equal(result && result.status, 200, "Session still valid: " + JSON.stringify(result));
+                    resolve_test();
+                })
+            })
+        })
+    })
+
+    // ---- RTT ----
+
+    await asyncTest("RTT.EnableAndReceive", 4, () => {
+        let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false)
+        let channelID = GAME_ID + ":sy:mysyschannel"
+        let postChatJSON = {
+            service: "chat",
+            operation: "SYS_POST_CHAT_MESSAGE",
+            data: {
+                channelId: channelID,
+                content: {
+                    text: "Hello World",
+                    custom: {
+                        somethingCustom: "wow"
                     }
+                },
+                recordInHistory: false,
+                from: {
+                    name: "Homer",
+                    pic: "http://www.simpsons.test/homer.jpg"
                 }
             }
-            let channelConnectJSON = {
-                service: "chat",
-                operation: "SYS_CHANNEL_CONNECT",
-                data: {
-                    channelId: channelID,
-                    maxReturn: 10
-                }
+        }
+        let channelConnectJSON = {
+            service: "chat",
+            operation: "SYS_CHANNEL_CONNECT",
+            data: {
+                channelId: channelID,
+                maxReturn: 10
             }
-            let msgReceived = false
+        }
+        let msgReceived = false
 
-            S2S.setLogEnabled(s2s, true)
+        S2S.setLogEnabled(s2s, true)
 
-            S2S.authenticate(s2s, (s2s, result) => {
-                equal(result && result.status, 200, "Authenticate: " + JSON.stringify(result))
+        S2S.authenticate(s2s, (s2s, result) => {
+            equal(result && result.status, 200, "Authenticate: " + JSON.stringify(result))
 
-                S2S.enableRTT(s2s, onRTTEnabled, (error) => {
-                    console.log("enable RTT failed " + JSON.stringify(error))
-                    resolve_test()
-                })
-            })
-
-            function onRTTEnabled() {
-                equal(S2S.rttIsEnabled(), true, "RTT enabled")
-                S2S.registerRTTRawCallback(onRTTCallbackReceived)
-
-                S2S.request(s2s, channelConnectJSON, onChannelConnectRequestSuccess)
-            }
-
-            function onChannelConnectRequestSuccess() {
-                S2S.request(s2s, postChatJSON, (s2s, result) => {
-                    console.log("Post Chat Msg Req success")
-                })
-            }
-
-            function onRTTCallbackReceived(message) {
-                if (message.service === "chat" && message.operation === "INCOMING") {
-                    msgReceived = true
-                }
-
-                equal(msgReceived, true, "Received chat message - " + JSON.stringify(message))
-
-                S2S.disableRTT()
-
-                equal(S2S.rttIsEnabled(), false, "RTT disabled")
-
+            S2S.enableRTT(s2s, onRTTEnabled, (error) => {
+                console.log("enable RTT failed " + JSON.stringify(error))
                 resolve_test()
-            }
+            })
         })
-    }
+
+        function onRTTEnabled() {
+            equal(S2S.rttIsEnabled(), true, "RTT enabled")
+            S2S.registerRTTRawCallback(onRTTCallbackReceived)
+
+            S2S.request(s2s, channelConnectJSON, onChannelConnectRequestSuccess)
+        }
+
+        function onChannelConnectRequestSuccess() {
+            S2S.request(s2s, postChatJSON, (s2s, result) => {
+                console.log("Post Chat Msg Req success")
+            })
+        }
+
+        function onRTTCallbackReceived(message) {
+            if (message.service === "chat" && message.operation === "INCOMING") {
+                msgReceived = true
+            }
+
+            equal(msgReceived, true, "Received chat message - " + JSON.stringify(message))
+
+            S2S.disableRTT()
+
+            equal(S2S.rttIsEnabled(), false, "RTT disabled")
+
+            resolve_test()
+        }
+    })
+    await asyncTest("RTT.Disable", 5, () =>
+    {
+        let s2s = newContext(false)
+        let fail = (error) => { console.log("enable RTT failed " + JSON.stringify(error)); resolve_test() }
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            equal(result && result.status, 200, JSON.stringify(result));
+            S2S.enableRTT(s2s, () =>
+            {
+                equal(S2S.rttIsEnabled(), true, "Enabled");
+                S2S.disableRTT()
+                equal(S2S.rttIsEnabled(), false, "Disabled");
+                S2S.enableRTT(s2s, () =>
+                {
+                    equal(S2S.rttIsEnabled(), true, "Re-enabled");
+                    S2S.disableRTT()
+                    equal(S2S.rttIsEnabled(), false, "Disabled again");
+                    resolve_test();
+                }, fail)
+            }, fail)
+        })
+    })
 }
 
 async function run_globalfilev3_tests()
 {
-    if (!module("GlobalFileV3", null, null)) return;
+    module("S2S", null, null);
 
     // Shared state: captured from SysCreateFolder and UploadGlobalFile responses
     var gfv3FolderTreeId = "";
@@ -535,7 +836,7 @@ async function run_globalfilev3_tests()
     var gfv3FileVersion = 1;
 
     // Test 1 (parity: dotnet #8): SysGetGlobalFileList
-    await asyncTest("sysGetGlobalFileList", 2, () =>
+    await asyncTest("GlobalFileV3.GetGlobalFileList", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -555,7 +856,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 2 (parity: dotnet #9): SysLookupFolder
-    await asyncTest("sysLookupFolder", 2, () =>
+    await asyncTest("GlobalFileV3.LookupFolder", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -570,7 +871,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 3 (parity: dotnet #10): SysCreateFolder — captures treeId
-    await asyncTest("sysCreateFolder", 2, () =>
+    await asyncTest("GlobalFileV3.CreateFolder", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -589,7 +890,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 4 (parity: dotnet #11): UploadGlobalFile — captures fileId and version
-    await asyncTest("uploadGlobalFile", 2, () =>
+    await asyncTest("GlobalFileV3.UploadGlobalFile", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.setLogEnabled(s2s, true);
@@ -613,7 +914,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 5 (parity: dotnet #12): SysGetFileInfo
-    await asyncTest("sysGetFileInfo", 2, () =>
+    await asyncTest("GlobalFileV3.GetFileInfo", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -628,7 +929,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 6 (parity: dotnet #13): SysGetFileInfoSimple
-    await asyncTest("sysGetFileInfoSimple", 2, () =>
+    await asyncTest("GlobalFileV3.GetFileInfoSimple", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -644,7 +945,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 7 (parity: dotnet #14): SysCheckFilenameExists
-    await asyncTest("sysCheckFilenameExists", 2, () =>
+    await asyncTest("GlobalFileV3.CheckFilenameExists", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -660,7 +961,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 8 (parity: dotnet #15): SysCheckFullpathFilenameExists
-    await asyncTest("sysCheckFullpathFilenameExists", 2, () =>
+    await asyncTest("GlobalFileV3.CheckFullpathFilenameExists", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -677,7 +978,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 9 (parity: dotnet #16): SysGetGlobalCDNUrl
-    await asyncTest("sysGetGlobalCDNUrl", 2, () =>
+    await asyncTest("GlobalFileV3.GetGlobalCDNUrl", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -692,7 +993,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 10 (parity: dotnet #17): SysCopyGlobalFile
-    await asyncTest("sysCopyGlobalFile", 2, () =>
+    await asyncTest("GlobalFileV3.CopyGlobalFile", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -708,7 +1009,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 11 (parity: dotnet #18): SysMoveGlobalFile
-    await asyncTest("sysMoveGlobalFile", 2, () =>
+    await asyncTest("GlobalFileV3.MoveGlobalFile", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -724,7 +1025,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 12 (parity: dotnet #19): SysRenameFolder
-    await asyncTest("sysRenameFolder", 2, () =>
+    await asyncTest("GlobalFileV3.RenameFolder", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -739,7 +1040,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 13 (parity: dotnet #20): SysDeleteGlobalFiles — cleanup files
-    await asyncTest("sysDeleteGlobalFiles", 2, () =>
+    await asyncTest("GlobalFileV3.DeleteGlobalFiles", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -755,7 +1056,7 @@ async function run_globalfilev3_tests()
     });
 
     // Test 14 (parity: dotnet #21): SysDeleteFolder — cleanup folder
-    await asyncTest("sysDeleteFolder", 2, () =>
+    await asyncTest("GlobalFileV3.DeleteFolder", 2, () =>
     {
         let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
         S2S.authenticate(s2s, (s2s, result) =>
@@ -771,10 +1072,100 @@ async function run_globalfilev3_tests()
     });
 }
 
+// Runs fn with the given env vars set (undefined = unset), then restores them.
+function withEnv(vars, fn)
+{
+    let saved = {}
+    for (let key in vars)
+    {
+        saved[key] = process.env[key]
+        if (vars[key] === undefined) delete process.env[key]
+        else process.env[key] = vars[key]
+    }
+    try { return fn() }
+    finally
+    {
+        for (let key in saved)
+        {
+            if (saved[key] === undefined) delete process.env[key]
+            else process.env[key] = saved[key]
+        }
+    }
+}
+
+async function run_prl_logging_tests()
+{
+    module("S2S", null, null);
+
+    // ---- PRL ----
+
+    await asyncTest("PRL.IsPreReadyLaunch", 3, () =>
+    {
+        equal(withEnv({ PRE_READY_LAUNCH: "TRUE" }, PRL.isPreReadyLaunch), true, "TRUE");
+        equal(withEnv({ PRE_READY_LAUNCH: "false" }, PRL.isPreReadyLaunch), false, "false");
+        equal(withEnv({ PRE_READY_LAUNCH: undefined }, PRL.isPreReadyLaunch), false, "unset");
+        resolve_test();
+    })
+
+    await asyncTest("PRL.GetTimeoutSecs", 4, () =>
+    {
+        equal(withEnv({ PRL_TIMEOUT_SECS: undefined, PRE_READY_LAUNCH_TIMEOUT_SECS: undefined }, PRL.getTimeoutSecs), 60, "default");
+        equal(withEnv({ PRL_TIMEOUT_SECS: "15", PRE_READY_LAUNCH_TIMEOUT_SECS: "20" }, PRL.getTimeoutSecs), 15, "PRL_TIMEOUT_SECS wins");
+        equal(withEnv({ PRL_TIMEOUT_SECS: undefined, PRE_READY_LAUNCH_TIMEOUT_SECS: "20" }, PRL.getTimeoutSecs), 20, "fallback var");
+        equal(withEnv({ PRL_TIMEOUT_SECS: "abc", PRE_READY_LAUNCH_TIMEOUT_SECS: undefined }, PRL.getTimeoutSecs), 60, "not a number");
+        resolve_test();
+    })
+
+    await asyncTest("PRL.ParseServerContext", 4, () =>
+    {
+        equal(withEnv({ SERVER_CONTEXT: '{"lobbyId":"1:2"}' }, PRL.parseServerContext).lobbyId, "1:2", "plain JSON");
+        equal(withEnv({ SERVER_CONTEXT: "'{\\\"lobbyId\\\":\\\"1:2\\\"}'" }, PRL.parseServerContext).lobbyId, "1:2", "quoted + escaped");
+        equal(JSON.stringify(withEnv({ SERVER_CONTEXT: undefined }, PRL.parseServerContext)), "{}", "unset");
+        equal(JSON.stringify(withEnv({ SERVER_CONTEXT: "not json" }, PRL.parseServerContext)), "{}", "invalid");
+        resolve_test();
+    })
+
+    // ---- Logging ----
+
+    await asyncTest("Logging.SecretRedaction", 5, () =>
+    {
+        let lines = []
+        let realLog = console.log
+        // Swallowed, not echoed: the shown-secrets pass must not reach the test output.
+        let capture = () => { lines = []; console.log = (...args) => lines.push(args.join(" ")) }
+        let release = () => { console.log = realLog }
+
+        let s2s = newContext(false)
+        capture()
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            S2S.request(s2s, runScript(), () =>
+            {
+                release()
+                let redacted = lines.join("\n")
+                equal(result && result.status, 200, "Auth");
+                ok(redacted.indexOf(SERVER_SECRET) < 0, "Server secret not logged");
+                ok(redacted.indexOf(s2s.sessionId) < 0, "Session id not logged");
+                ok(redacted.indexOf("[REDACTED]") >= 0, "Redaction marker logged");
+
+                S2S.setShowSecretLogs(s2s, true)
+                capture()
+                S2S.request(s2s, runScript(), () =>
+                {
+                    release()
+                    ok(lines.join("\n").indexOf(s2s.sessionId) >= 0, "Session id logged when enabled");
+                    resolve_test();
+                })
+            })
+        })
+    })
+}
+
 async function main()
 {
     await run_tests();
     await run_globalfilev3_tests();
+    await run_prl_logging_tests();
 
     console.log(((test_passed === test_count) ? "\x1b[32m[PASSED] " : "\x1b[31m[FAILED] ") + test_passed + "/" + test_count + " passed\x1b[0m");
     console.log(fail_log.join("\n"));
