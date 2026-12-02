@@ -834,6 +834,9 @@ async function run_globalfilev3_tests()
     var gfv3FolderTreeId = "";
     var gfv3FileId = "";
     var gfv3FileVersion = 1;
+    // Unique per run so parallel runs on the same app don't collide.
+    const gfv3Folder = "ut_" + require('crypto').randomBytes(6).toString('hex');
+    const gfv3Renamed = gfv3Folder + "_renamed";
 
     // Test 1 (parity: dotnet #8): SysGetGlobalFileList
     await asyncTest("GlobalFileV3.GetGlobalFileList", 2, () =>
@@ -877,7 +880,7 @@ async function run_globalfilev3_tests()
         S2S.authenticate(s2s, (s2s, result) =>
         {
             equal(result && result.status, 200, "Auth: " + JSON.stringify(result));
-            GFV3.sysCreateFolder(s2s, "s2s_test_folder", -1, "s2s_test_folder_2",
+            GFV3.sysCreateFolder(s2s, "s2s_test_folder", -1, gfv3Folder,
                 "S2S integration test folder", false, (s2s, result) =>
             {
                 if (result && result.status === 200 && result.data && result.data.createdTreeId) {
@@ -935,7 +938,7 @@ async function run_globalfilev3_tests()
         S2S.authenticate(s2s, (s2s, result) =>
         {
             equal(result && result.status, 200, "Auth: " + JSON.stringify(result));
-            GFV3.sysGetFileInfoSimple(s2s, "s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt",
+            GFV3.sysGetFileInfoSimple(s2s, "s2s_test_folder/" + gfv3Folder, "s2s_test_file.txt",
                 (s2s, result) =>
             {
                 equal(result && result.status, 200, "SysGetFileInfoSimple: " + JSON.stringify(result));
@@ -951,7 +954,7 @@ async function run_globalfilev3_tests()
         S2S.authenticate(s2s, (s2s, result) =>
         {
             equal(result && result.status, 200, "Auth: " + JSON.stringify(result));
-            GFV3.sysCheckFilenameExists(s2s, "s2s_test_folder/s2s_test_folder_2", "s2s_test_file.txt",
+            GFV3.sysCheckFilenameExists(s2s, "s2s_test_folder/" + gfv3Folder, "s2s_test_file.txt",
                 (s2s, result) =>
             {
                 equal(result && result.status, 200, "SysCheckFilenameExists: " + JSON.stringify(result));
@@ -968,7 +971,7 @@ async function run_globalfilev3_tests()
         {
             equal(result && result.status, 200, "Auth: " + JSON.stringify(result));
             GFV3.sysCheckFullpathFilenameExists(s2s,
-                "s2s_test_folder/s2s_test_folder_2/s2s_test_file.txt", (s2s, result) =>
+                "s2s_test_folder/" + gfv3Folder + "/s2s_test_file.txt", (s2s, result) =>
             {
                 equal(result && result.status, 200,
                     "SysCheckFullpathFilenameExists: " + JSON.stringify(result));
@@ -1031,7 +1034,7 @@ async function run_globalfilev3_tests()
         S2S.authenticate(s2s, (s2s, result) =>
         {
             equal(result && result.status, 200, "Auth: " + JSON.stringify(result));
-            GFV3.sysRenameFolder(s2s, gfv3FolderTreeId, -1, "s2s_test_folder_renamed", (s2s, result) =>
+            GFV3.sysRenameFolder(s2s, gfv3FolderTreeId, -1, gfv3Renamed, (s2s, result) =>
             {
                 equal(result && result.status, 200, "SysRenameFolder: " + JSON.stringify(result));
                 resolve_test();
@@ -1047,7 +1050,7 @@ async function run_globalfilev3_tests()
         {
             equal(result && result.status, 200, "Auth: " + JSON.stringify(result));
             GFV3.sysDeleteGlobalFiles(s2s, gfv3FolderTreeId,
-                "s2s_test_folder/s2s_test_folder_renamed", -1, true, (s2s, result) =>
+                "s2s_test_folder/" + gfv3Renamed, -1, true, (s2s, result) =>
             {
                 equal(result && result.status, 200, "SysDeleteGlobalFiles: " + JSON.stringify(result));
                 resolve_test();
@@ -1063,11 +1066,33 @@ async function run_globalfilev3_tests()
         {
             equal(result && result.status, 200, "Auth: " + JSON.stringify(result));
             GFV3.sysDeleteFolder(s2s, gfv3FolderTreeId,
-                "s2s_test_folder/s2s_test_folder_renamed", -1, true, (s2s, result) =>
+                "s2s_test_folder/" + gfv3Renamed, -1, true, (s2s, result) =>
             {
                 equal(result && result.status, 200, "SysDeleteFolder: " + JSON.stringify(result));
                 resolve_test();
             });
+        });
+    });
+
+    // Not a test: removes this run's folder if a step failed before DeleteFolder.
+    await new Promise(resolve =>
+    {
+        let s2s = S2S.init(GAME_ID, SERVER_NAME, SERVER_SECRET, S2S_URL, false);
+        S2S.authenticate(s2s, () =>
+        {
+            let names = [gfv3Folder, gfv3Renamed];
+            let next = () =>
+            {
+                if (!names.length) return resolve();
+                let path = "s2s_test_folder/" + names.shift();
+                GFV3.sysLookupFolder(s2s, path, (s2s, found) =>
+                {
+                    let treeId = found && found.status === 200 && found.data && found.data.treeId;
+                    if (!treeId) return next();
+                    GFV3.sysDeleteFolder(s2s, treeId, path, -1, true, () => next());
+                });
+            };
+            next();
         });
     });
 }
