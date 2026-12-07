@@ -1184,6 +1184,99 @@ async function run_prl_logging_tests()
             })
         })
     })
+
+    await asyncTest("Logging.LogCallback", 16, () =>
+    {
+        const https = require('https')
+        const { EventEmitter } = require('events')
+
+        // Canned https: reply is { error } or { statusCode, body }.
+        let reply
+        let realRequest = https.request
+        https.request = (options, onResponse) =>
+        {
+            let req = new EventEmitter()
+            req.write = () => {}
+            req.end = () => setImmediate(() =>
+            {
+                if (reply.error) return req.emit("error", reply.error)
+                let res = new EventEmitter()
+                res.statusCode = reply.statusCode
+                onResponse(res)
+                res.emit("data", reply.body)
+                res.emit("end")
+            })
+            return req
+        }
+
+        let lines = []
+        let realLog = console.log
+        let realError = console.error
+        let capture = () => { lines = []; console.log = console.error = (...args) => lines.push(args.join(" ")) }
+        let release = () => { console.log = realLog; console.error = realError }
+        let finish = () => { release(); https.request = realRequest; resolve_test() }
+
+        let s2s = S2S.init("00000", "canned", "canned-secret", "localhost", false)
+        let entries = []
+        S2S.setLogCallback(s2s, (context, entry) => entries.push(entry))
+        let authOk = JSON.stringify(CANNED_AUTH_OK)
+
+        // Errors reach the callback with logging disabled, and stay off the console.
+        let down = new Error("canned down")
+        reply = { error: down }
+        capture()
+        S2S.authenticate(s2s, (s2s, result) =>
+        {
+            release()
+            equal(result && result.status, 900, "Transport error still calls back");
+            equal(entries.length, 1, "One entry for the transport error");
+            equal(entries[0] && entries[0].level, "error", "Transport error level");
+            ok(!!entries[0] && entries[0].error === down, "Transport error object");
+            equal(lines.length, 0, "Nothing on the console");
+
+            entries = []
+            reply = { statusCode: 502, body: '<html>{"serverSecret":"canned-secret"}' }
+            S2S.authenticate(s2s, () =>
+            {
+                let entry = entries[0] || {}
+                equal(entries.length, 1, "One entry for the parse error");
+                equal(entry.level, "error", "Parse error level");
+                equal(entry.statusCode, 502, "Parse error status code");
+                ok(!!entry.responseBody && entry.responseBody.indexOf("canned-secret") < 0, "Response body redacted");
+
+                // Verbose entries only with logging enabled.
+                entries = []
+                reply = { statusCode: 200, body: authOk }
+                S2S.setLogEnabled(s2s, true)
+                S2S.authenticate(s2s, (s2s, result) =>
+                {
+                    let recv = entries.find(e => e.message.indexOf("[S2S RECV") === 0) || {}
+                    equal(result && result.status, 200, "Auth");
+                    equal(entries.filter(e => e.level === "debug").length, 2, "Send and receive entries");
+                    equal(recv.statusCode, 200, "Receive status code");
+                    ok(entries.map(e => e.message).join("\n").indexOf("canned-secret") < 0, "Secret not in entries");
+                    S2S.disconnect(s2s)
+
+                    // A throwing logger falls back to the console and the request completes.
+                    S2S.setLogCallback(s2s, () => { throw new Error("canned logger failure") })
+                    capture()
+                    S2S.authenticate(s2s, (s2s, result) =>
+                    {
+                        release()
+                        S2S.disconnect(s2s)
+                        equal(result && result.status, 200, "Request completes when the logger throws");
+                        ok(lines.join("\n").indexOf("[S2S SEND") >= 0, "Falls back to the console");
+
+                        let threw = false
+                        try { S2S.setLogCallback(s2s, 42) } catch (e) { threw = e instanceof TypeError }
+                        S2S.setLogCallback(s2s, null)
+                        ok(threw && s2s.logCallback === null, "Rejects a non-function; null restores the console");
+                        finish()
+                    })
+                })
+            })
+        })
+    })
 }
 
 async function main()

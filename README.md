@@ -41,6 +41,34 @@ brainclouds2s.request(S2S.context, {
 
 ```
 
+## Logging
+
+Core S2S logs can be sent to a callback for each context, in place of the console:
+
+```javascript
+brainclouds2s.setLogCallback(S2S.context, (context, entry) => {
+    if (entry.level === 'error') {
+        myMonitoring.report(entry.message, entry.error, entry.statusCode, entry.responseBody);
+    }
+});
+```
+
+Entries contain `level` (`debug` or `error`) and `message`, with optional fields:
+
+| Field | On |
+|---|---|
+| `error` | Transport, parse and request-callback errors: the original `Error` |
+| `statusCode` | Response and parse-error entries: the HTTP status |
+| `responseBody` | Parse errors: the raw body, with secrets redacted unless `setShowSecretLogs(context, true)` is set |
+
+Error entries always reach the callback. Request, response and heartbeat (`debug`) entries
+also need `setLogEnabled(context, true)`. A request that fails with a valid brainCloud error
+response is not an error entry; it's the result passed to your request callback.
+
+Call `setLogCallback(context, null)` to restore console logging. If the callback throws
+(or returns a promise that rejects), the SDK reports that to the console and carries on.
+This callback covers core S2S logging; RTT, PRL and global-file logging still go to the console.
+
 ## Config Info
 
 **App Id** is viewable on the **Design | Core App Info | Application IDs** page.

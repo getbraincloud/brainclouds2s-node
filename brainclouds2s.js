@@ -40,13 +40,31 @@ const STATE_DISCONNECTED = 0
 const STATE_AUTHENTICATING = 1
 const STATE_CONNECTED = 2
 
+// Log callback if set, else console. A failing logger never interrupts the request.
+function log(context, level, message, details) {
+    if (context.logCallback) {
+        const onError = error => console.error(`[S2S Log Callback Error ${context.appId}]`, error)
+        try {
+            const result = context.logCallback(context, { ...details, level, message })
+            if (result && typeof result.catch === 'function') {
+                result.catch(onError)
+            }
+            return
+        }
+        catch (error) {
+            onError(error)
+        }
+    }
+    console.log(message)
+}
+
 // Execute the S2S request
 function s2sRequest(context, json, callback) {
     var postData = JSON.stringify(json)
 
     if (context.logEnabled) {
         const logData = context.showSecretLogs ? postData : redactSecretKeys(postData)
-        console.log(`[S2S SEND ${context.appId}] ${logData}`)
+        log(context, 'debug', `[S2S SEND ${context.appId}] ${logData}`)
     }
 
     var options = {
@@ -72,7 +90,7 @@ function s2sRequest(context, json, callback) {
         res.on('end', () => {
             if (context.logEnabled) {
                 const logData = context.showSecretLogs ? data : redactSecretKeys(data)
-                console.log(`[S2S RECV ${context.appId}] ${logData}`)
+                log(context, 'debug', `[S2S RECV ${context.appId}] ${logData}`, { statusCode: res.statusCode })
             }
             let responseData = null;
             if (data) {
@@ -80,14 +98,19 @@ function s2sRequest(context, json, callback) {
                     responseData = JSON.parse(data);
                 }
                 catch (error) {
-                    console.log(`[S2S Error parsing response data ${context.appId}] ${error}`)
+                    log(context, 'error', `[S2S Error parsing response data ${context.appId}] ${error}`, {
+                        error,
+                        statusCode: res.statusCode,
+                        responseBody: context.showSecretLogs ? data : redactSecretKeys(data)
+                    })
                 }
             }
             callCallback(context, responseData, callback)
         })
     }).on("error", err => {
-        if (context.logEnabled) {
-            console.log(`[S2S Error making request ${context.appId}] ${err.message}`)
+        // A log callback always gets errors; the console only when logging is enabled.
+        if (context.logEnabled || context.logCallback) {
+            log(context, 'error', `[S2S Error making request ${context.appId}] ${err.message}`, { error: err })
         }
         callCallback(context, null, callback)
     })
@@ -101,7 +124,7 @@ function startHeartbeat(context) {
     stopHeartbeat(context)
     context.heartbeatInternalId = setInterval(() => {
         if (context.logEnabled) {
-            console.log("Heartbeat")
+            log(context, 'debug', 'Heartbeat')
         }
         // Queued like any request, so it never pops someone else's entry.
         queueRequest(context, {
@@ -267,7 +290,7 @@ function callCallback(context, data, callback) {
             callback(context, data);
         }
         catch (error) {
-            console.log(`[S2S Callback Error ${context.appId}] ${error}`)
+            log(context, 'error', `[S2S Callback Error ${context.appId}] ${error}`, { error })
         }
     }
 }
@@ -301,6 +324,7 @@ exports.init = (appId, serverName, serverSecret, url, autoAuth) => {
         serverName: serverName,
         serverSecret: serverSecret,
         logEnabled: false,
+        logCallback: null,
         showSecretLogs: false,
         state: STATE_DISCONNECTED,
         packetId: 0,
@@ -326,12 +350,28 @@ exports.disconnect = context => {
 }
 
 /*
- * Set wether S2S messages and errors are logged to the console
+ * Set whether S2S messages and errors use the configured logging destination
  * @param context S2S context object returned by init
  * @param enabled Will log if true. Default false
  */
 exports.setLogEnabled = (context, enabled) => {
     context.logEnabled = enabled
+}
+
+/*
+ * Set a callback for core S2S logs, in place of the console.
+ * Errors (transport, parsing, request callback) always reach it; request,
+ * response and heartbeat entries still need setLogEnabled(context, true).
+ * @param context S2S context object returned by init
+ * @param callback Function (context, entry), or null to restore console logging.
+ *                 entry contains level ('debug' or 'error'), message, and
+ *                 optional error, statusCode and responseBody fields.
+ */
+exports.setLogCallback = (context, callback) => {
+    if (callback !== null && typeof callback !== 'function') {
+        throw new TypeError('Log callback must be a function or null')
+    }
+    context.logCallback = callback
 }
 
 /*
